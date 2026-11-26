@@ -98,28 +98,60 @@ app.post(
         });
 
         if (!existingPayment && session.payment_status === "paid") {
+          const bookingId = session.metadata?.bookingId;
+          const pType = session.metadata?.payment_type || "advance";
+          const pLabel = pType === "final" ? "Final (50%)" : "Advance (50%)";
+
           const payment = {
-            bookingId: session.metadata?.bookingId,
+            bookingId,
             userEmail: session.customer_email,
             amount: session.amount_total / 100,
             transactionId: session.payment_intent,
-            serviceName: session.metadata?.serviceName || "Unknown Service",
+            serviceName: `${session.metadata?.serviceName || "Decoration Service"} - ${pLabel}`,
+            originalServiceName: session.metadata?.serviceName || "Decoration Service",
+            paymentType: pType,
+            paymentLabel: pLabel,
             createdAt: new Date(),
           };
 
           const paymentResult = await paymentsCollection.insertOne(payment);
 
-          if (session.metadata?.bookingId) {
-            await bookingsCollection.updateOne(
-              { _id: new ObjectId(session.metadata.bookingId) },
-              {
-                $set: {
-                  isPaid: true,
-                  paymentId: paymentResult.insertedId.toString(),
-                  paidAt: new Date(),
-                },
-              }
-            );
+          if (bookingId) {
+            const b = await bookingsCollection.findOne({ _id: new ObjectId(bookingId) });
+            const totalAmount = Number(b?.serviceCost || b?.totalAmount || payment.amount * 2);
+            const advanceAmount = b?.advance_amount != null ? b.advance_amount : Math.round(totalAmount * 0.5);
+            const remainingAmount = b?.remaining_amount != null ? b.remaining_amount : totalAmount - advanceAmount;
+
+            if (pType === "final") {
+              await bookingsCollection.updateOne(
+                { _id: new ObjectId(bookingId) },
+                {
+                  $set: {
+                    final_paid: true,
+                    remaining_amount: remainingAmount,
+                    final_paid_at: new Date(),
+                    payment_stage: "fully_paid",
+                    isPaid: true,
+                    paidAt: new Date(),
+                    finalPaymentId: paymentResult.insertedId.toString(),
+                  },
+                }
+              );
+            } else {
+              await bookingsCollection.updateOne(
+                { _id: new ObjectId(bookingId) },
+                {
+                  $set: {
+                    advance_paid: true,
+                    advance_amount: advanceAmount,
+                    remaining_amount: remainingAmount,
+                    advance_paid_at: new Date(),
+                    payment_stage: "advance_paid",
+                    advancePaymentId: paymentResult.insertedId.toString(),
+                  },
+                }
+              );
+            }
           }
         }
       } catch (error) {
@@ -531,8 +563,21 @@ app.get("/api/users/:email", ensureDB, verifyToken, async (req, res) => {
 
 // Get All Users (Admin only)
 app.get("/api/users", ensureDB, verifyToken, verifyAdmin, async (req, res) => {
-  const result = await usersCollection.find().toArray();
-  res.send(result);
+  const users = await usersCollection.find().toArray();
+  const allServices = await servicesCollection.find().project({ service_name: 1 }).toArray();
+  const serviceMap = new Map(allServices.map((s) => [s._id.toString(), s.service_name]));
+
+  const enrichedUsers = users.map((user) => {
+    if (user.role === "decorator") {
+      const servicesProvided = Array.isArray(user.services)
+        ? user.services.map((sId) => serviceMap.get(sId?.toString())).filter(Boolean)
+        : (user.specialty ? [user.specialty] : []);
+      return { ...user, servicesProvided };
+    }
+    return user;
+  });
+
+  res.send(enrichedUsers);
 });
 
 // Update User Role (Admin only)
@@ -568,12 +613,58 @@ app.get("/api/decorators", ensureDB, async (req, res) => {
     query.$or = [
       { displayName: { $regex: search, $options: "i" } },
       { specialty: { $regex: search, $options: "i" } },
+      { email: { $regex: search, $options: "i" } },
     ];
   }
 
   const decorators = await usersCollection.find(query).toArray();
-  res.send(decorators);
+  const allServices = await servicesCollection.find().project({ service_name: 1 }).toArray();
+  const serviceMap = new Map(allServices.map((s) => [s._id.toString(), s.service_name]));
+
+  const enrichedDecorators = decorators.map((dec) => {
+    const servicesProvided = Array.isArray(dec.services)
+      ? dec.services.map((sId) => serviceMap.get(sId?.toString())).filter(Boolean)
+      : (dec.specialty ? [dec.specialty] : []);
+    return { ...dec, servicesProvided };
+  });
+
+  res.send(enrichedDecorators);
 });
+
+// Update Decorator Services and Info (Admin only)
+app.patch(
+  "/api/decorators/:id/services",
+  ensureDB,
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const id = req.params.id;
+      const { services, phone, displayName } = req.body;
+
+      const filter = { _id: new ObjectId(id) };
+      const updateFields = {
+        updatedAt: new Date(),
+      };
+
+      if (Array.isArray(services)) {
+        updateFields.services = services.map((s) => s.toString());
+      }
+      if (phone !== undefined) {
+        updateFields.phone = phone;
+      }
+      if (displayName !== undefined) {
+        updateFields.displayName = displayName;
+      }
+
+      const result = await usersCollection.updateOne(filter, { $set: updateFields });
+      res.send({ success: true, result });
+    } catch (error) {
+      console.error("Error updating decorator services:", error);
+      res.status(500).send({ message: "Failed to update decorator services" });
+    }
+  }
+);
 
 // Update Decorator Profile
 app.patch(
@@ -731,10 +822,69 @@ app.get("/api/service-categories", ensureDB, async (req, res) => {
 
 // Create Booking
 app.post("/api/bookings", ensureDB, verifyToken, async (req, res) => {
+  const totalAmount = Number(req.body.serviceCost || req.body.totalAmount || 0);
+  const advanceAmount = Math.round(totalAmount * 0.5);
+  const remainingAmount = totalAmount - advanceAmount;
+
+  // Service-based decorator assignment logic:
+  // Find approved decorators who provide this exact service
+  const serviceIdStr = req.body.serviceId?.toString();
+  const serviceNameStr = req.body.serviceName || "";
+
+  let assignedDecorator = null;
+  if (serviceIdStr) {
+    // 1. Find approved decorators who list this serviceId in their services array
+    const eligibleDecorators = await usersCollection
+      .find({
+        role: "decorator",
+        isApproved: true,
+        services: serviceIdStr,
+      })
+      .toArray();
+
+    if (eligibleDecorators.length > 0) {
+      assignedDecorator = eligibleDecorators[0];
+    } else {
+      // Fallback: check if any approved decorator has matching servicesProvided or specialty
+      const allApproved = await usersCollection
+        .find({ role: "decorator", isApproved: true })
+        .toArray();
+
+      const nameMatch = allApproved.find((d) => {
+        if (Array.isArray(d.servicesProvided)) {
+          return d.servicesProvided.some(
+            (sp) => sp.toLowerCase() === serviceNameStr.toLowerCase()
+          );
+        }
+        if (d.specialty) {
+          return serviceNameStr.toLowerCase().includes(d.specialty.toLowerCase());
+        }
+        return false;
+      });
+
+      if (nameMatch) {
+        assignedDecorator = nameMatch;
+      }
+    }
+  }
+
   const booking = {
     ...req.body,
-    status: "pending",
+    status: assignedDecorator ? "assigned" : "pending",
+    decoratorId: assignedDecorator ? assignedDecorator._id.toString() : null,
+    decoratorEmail: assignedDecorator ? assignedDecorator.email : null,
+    decoratorName: assignedDecorator ? assignedDecorator.displayName : null,
+    decoratorPhone: assignedDecorator ? (assignedDecorator.phone || "+880 1712 345678") : null,
+    decoratorPhoto: assignedDecorator ? (assignedDecorator.photoURL || "/images/decorators/ryin.jpg") : null,
+    assignedAt: assignedDecorator ? new Date() : null,
+    noDecoratorAvailable: !assignedDecorator,
     isPaid: false,
+    advance_paid: false,
+    final_paid: false,
+    service_completed: false,
+    advance_amount: advanceAmount,
+    remaining_amount: remainingAmount,
+    payment_stage: "unpaid",
     createdAt: new Date(),
   };
 
@@ -746,8 +896,58 @@ app.post("/api/bookings", ensureDB, verifyToken, async (req, res) => {
     { $inc: { bookingCount: 1 } }
   );
 
-  res.send(result);
+  res.send({ ...result, booking });
 });
+
+// Helper to normalize 50/50 payment fields for legacy & current bookings
+const normalizeBookingData = (b) => {
+  if (!b) return b;
+  const totalAmount = Number(b.serviceCost || b.totalAmount || 0);
+  const advance_amount =
+    b.advance_amount != null ? b.advance_amount : Math.round(totalAmount * 0.5);
+  const remaining_amount =
+    b.remaining_amount != null
+      ? b.remaining_amount
+      : totalAmount - advance_amount;
+
+  let payment_stage = b.payment_stage;
+  let advance_paid = Boolean(b.advance_paid);
+  let final_paid = Boolean(b.final_paid);
+  let service_completed = Boolean(
+    b.service_completed || b.status === "completed"
+  );
+
+  if (!payment_stage) {
+    if (b.isPaid) {
+      payment_stage = "fully_paid";
+      advance_paid = true;
+      final_paid = true;
+      service_completed = true;
+    } else {
+      payment_stage = "unpaid";
+      advance_paid = false;
+      final_paid = false;
+    }
+  } else if (
+    (payment_stage === "advance_paid" || advance_paid) &&
+    !final_paid
+  ) {
+    // Flexible 50/50: Remaining payment is unlocked and payable at any time!
+    payment_stage = "final_due";
+  } else if (final_paid || b.isPaid) {
+    payment_stage = "fully_paid";
+  }
+
+  return {
+    ...b,
+    advance_paid,
+    advance_amount,
+    final_paid,
+    remaining_amount,
+    service_completed,
+    payment_stage,
+  };
+};
 
 // Get User Bookings
 app.get(
@@ -756,9 +956,9 @@ app.get(
   verifyToken,
   async (req, res) => {
     const email = req.params.email;
-    const { page = 1, limit = 10, sort } = req.query;
+    const { page = 1, limit = 50, sort } = req.query;
 
-    if (email !== req.user.email) {
+    if (email.toLowerCase() !== req.user.email?.toLowerCase()) {
       return res.status(403).send({ message: "Forbidden access" });
     }
 
@@ -768,19 +968,153 @@ app.get(
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
+    const userEmailRegex = new RegExp(`^${email.trim()}$`, "i");
+    const query = {
+      $or: [
+        { userEmail: { $regex: userEmailRegex } },
+        { customerEmail: { $regex: userEmailRegex } },
+        { email: { $regex: userEmailRegex } },
+      ],
+    };
+
     const bookings = await bookingsCollection
-      .find({ userEmail: email })
+      .find(query)
       .sort(sortOptions)
       .skip(skip)
       .limit(parseInt(limit))
       .toArray();
 
-    const total = await bookingsCollection.countDocuments({
-      userEmail: email,
-    });
+    const total = await bookingsCollection.countDocuments(query);
+
+    // Enrich bookings with decorator details & services provided
+    const allServices = await servicesCollection.find().project({ service_name: 1 }).toArray();
+    const serviceMap = new Map(allServices.map((s) => [s._id.toString(), s.service_name]));
+
+    const enrichedBookings = await Promise.all(
+      bookings.map(async (b) => {
+        let decorator = null;
+        let isDecoratorValid = false;
+
+        // 1. If booking already has a decorator assigned, verify they provide the exact booked service
+        if (b.decoratorId || b.decoratorEmail) {
+          let query;
+          try {
+            query = b.decoratorId ? { _id: new ObjectId(b.decoratorId) } : { email: b.decoratorEmail };
+          } catch {
+            query = { email: b.decoratorEmail };
+          }
+          const decUser = await usersCollection.findOne(query);
+
+          if (decUser && decUser.isApproved) {
+            const servicesProvided = Array.isArray(decUser.services)
+              ? decUser.services.map((sId) => serviceMap.get(sId?.toString())).filter(Boolean)
+              : (decUser.specialty ? [decUser.specialty] : []);
+
+            // Check if decorator provides this booking's exact service
+            const matchesService =
+              (Array.isArray(decUser.services) && b.serviceId && decUser.services.some((sId) => sId.toString() === b.serviceId.toString())) ||
+              (servicesProvided.length > 0 && b.serviceName && servicesProvided.some((sp) => sp.toLowerCase() === b.serviceName.toLowerCase()));
+
+            if (matchesService) {
+              isDecoratorValid = true;
+              decorator = {
+                _id: decUser._id.toString(),
+                displayName: decUser.displayName,
+                email: decUser.email,
+                phone: decUser.phone || b.decoratorPhone || "+880 1712 345678",
+                photoURL: decUser.photoURL || b.decoratorPhoto || "/images/decorators/ryin.jpg",
+                isApproved: decUser.isApproved,
+                servicesProvided,
+              };
+            }
+          }
+        }
+
+        // 2. If no valid decorator assigned who provides this service, find an approved decorator who does
+        if (!isDecoratorValid) {
+          let eligibleDec = null;
+          if (b.serviceId) {
+            eligibleDec = await usersCollection.findOne({
+              role: "decorator",
+              isApproved: true,
+              services: b.serviceId.toString(),
+            });
+          }
+
+          if (!eligibleDec && b.serviceName) {
+            const allApproved = await usersCollection.find({ role: "decorator", isApproved: true }).toArray();
+            eligibleDec = allApproved.find((d) => {
+              const provided = Array.isArray(d.services)
+                ? d.services.map((sId) => serviceMap.get(sId?.toString())).filter(Boolean)
+                : (d.specialty ? [d.specialty] : []);
+              return provided.some((sp) => sp.toLowerCase() === b.serviceName.toLowerCase());
+            });
+          }
+
+          if (eligibleDec) {
+            const servicesProvided = Array.isArray(eligibleDec.services)
+              ? eligibleDec.services.map((sId) => serviceMap.get(sId?.toString())).filter(Boolean)
+              : [b.serviceName];
+
+            decorator = {
+              _id: eligibleDec._id.toString(),
+              displayName: eligibleDec.displayName,
+              email: eligibleDec.email,
+              phone: eligibleDec.phone || "+880 1712 345678",
+              photoURL: eligibleDec.photoURL || "/images/decorators/ryin.jpg",
+              isApproved: true,
+              servicesProvided,
+            };
+
+            // Persist valid assignment in MongoDB
+            await bookingsCollection.updateOne(
+              { _id: b._id },
+              {
+                $set: {
+                  decoratorId: eligibleDec._id.toString(),
+                  decoratorEmail: eligibleDec.email,
+                  decoratorName: eligibleDec.displayName,
+                  decoratorPhone: eligibleDec.phone || "+880 1712 345678",
+                  decoratorPhoto: eligibleDec.photoURL || "/images/decorators/ryin.jpg",
+                  status: b.status === "pending" ? "assigned" : b.status,
+                  noDecoratorAvailable: false,
+                },
+              }
+            );
+          } else {
+            // No decorator provides this service
+            decorator = null;
+            if (b.decoratorId || b.decoratorEmail) {
+              // Clear previous unrelated decorator assignment from DB
+              await bookingsCollection.updateOne(
+                { _id: b._id },
+                {
+                  $set: {
+                    decoratorId: null,
+                    decoratorEmail: null,
+                    decoratorName: null,
+                    noDecoratorAvailable: true,
+                  },
+                }
+              );
+            }
+          }
+        }
+
+        return {
+          ...b,
+          decoratorName: decorator ? decorator.displayName : b.decoratorName,
+          decoratorEmail: decorator ? decorator.email : b.decoratorEmail,
+          decoratorPhone: decorator ? decorator.phone : b.decoratorPhone,
+          decoratorPhoto: decorator ? decorator.photoURL : b.decoratorPhoto,
+          decorator,
+          noDecoratorAvailable: !decorator,
+        };
+      })
+    );
 
     res.send({
-      bookings,
+      bookings: enrichedBookings.map(normalizeBookingData),
       total,
       page: parseInt(page),
       totalPages: Math.ceil(total / parseInt(limit)),
@@ -806,7 +1140,7 @@ app.get(
       .sort({ bookingDate: 1 })
       .toArray();
 
-    res.send(bookings);
+    res.send(bookings.map(normalizeBookingData));
   }
 );
 
@@ -831,7 +1165,7 @@ app.get(
       .find(query)
       .sort(sortOptions)
       .toArray();
-    res.send(bookings);
+    res.send(bookings.map(normalizeBookingData));
   }
 );
 
@@ -841,7 +1175,7 @@ app.get("/api/bookings/:id", ensureDB, verifyToken, async (req, res) => {
   const booking = await bookingsCollection.findOne({
     _id: new ObjectId(id),
   });
-  res.send(booking);
+  res.send(normalizeBookingData(booking));
 });
 
 // Update Booking
@@ -868,21 +1202,71 @@ app.patch(
   verifyToken,
   verifyAdmin,
   async (req, res) => {
-    const id = req.params.id;
-    const { decoratorEmail, decoratorName } = req.body;
+    try {
+      const id = req.params.id;
+      const { decoratorId, decoratorEmail, decoratorName } = req.body;
 
-    const filter = { _id: new ObjectId(id) };
-    const updateDoc = {
-      $set: {
-        decoratorEmail,
-        decoratorName,
-        status: "assigned",
-        assignedAt: new Date(),
-      },
-    };
+      const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+      if (!booking) {
+        return res.status(404).send({ message: "Booking not found" });
+      }
 
-    const result = await bookingsCollection.updateOne(filter, updateDoc);
-    res.send(result);
+      // Look up decorator
+      let decQuery;
+      if (decoratorId) {
+        try {
+          decQuery = { _id: new ObjectId(decoratorId) };
+        } catch {
+          decQuery = { email: decoratorEmail };
+        }
+      } else {
+        decQuery = { email: decoratorEmail };
+      }
+
+      const decorator = await usersCollection.findOne(decQuery);
+
+      if (!decorator || decorator.role !== "decorator") {
+        return res.status(400).send({ message: "Selected user is not a valid decorator." });
+      }
+
+      // Rule: Only Admin-approved and enabled decorators can be assigned
+      if (!decorator.isApproved) {
+        return res.status(400).send({
+          message: "Only approved and active decorators can be assigned to bookings.",
+        });
+      }
+
+      // Rule: Admin can only assign a decorator who provides the service associated with that booking
+      if (Array.isArray(decorator.services) && decorator.services.length > 0 && booking.serviceId) {
+        const providesService = decorator.services.some(
+          (sId) => sId.toString() === booking.serviceId.toString()
+        );
+        if (!providesService) {
+          return res.status(400).send({
+            message: "This decorator does not provide the service associated with this booking.",
+          });
+        }
+      }
+
+      const filter = { _id: new ObjectId(id) };
+      const updateDoc = {
+        $set: {
+          decoratorId: decorator._id.toString(),
+          decoratorEmail: decorator.email,
+          decoratorName: decorator.displayName || decoratorName,
+          decoratorPhone: decorator.phone || "+880 1712 345678",
+          decoratorPhoto: decorator.photoURL || "/images/decorators/ryin.jpg",
+          status: "assigned",
+          assignedAt: new Date(),
+        },
+      };
+
+      const result = await bookingsCollection.updateOne(filter, updateDoc);
+      res.send({ success: true, message: "Decorator assigned successfully", result });
+    } catch (error) {
+      console.error("Assign decorator error:", error);
+      res.status(500).send({ message: "Failed to assign decorator" });
+    }
   }
 );
 
@@ -893,19 +1277,108 @@ app.patch(
   verifyToken,
   verifyDecorator,
   async (req, res) => {
-    const id = req.params.id;
-    const { status } = req.body;
+    try {
+      const id = req.params.id;
+      const { status } = req.body;
 
-    const filter = { _id: new ObjectId(id) };
-    const updateDoc = {
-      $set: {
+      const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+      if (!booking) {
+        return res.status(404).send({ message: "Booking not found" });
+      }
+
+      const updateSet = {
         status,
         [`statusHistory.${status}`]: new Date(),
-      },
-    };
+        updatedAt: new Date(),
+      };
 
-    const result = await bookingsCollection.updateOne(filter, updateDoc);
-    res.send(result);
+      // If status is marked as completed, validate advance payment and update 50/50 stage
+      if (status === "completed") {
+        const isAdvanceDone =
+          booking.advance_paid ||
+          booking.isPaid ||
+          booking.payment_stage === "advance_paid" ||
+          booking.payment_stage === "fully_paid";
+
+        if (!isAdvanceDone) {
+          return res.status(400).send({
+            message: "Advance payment (50%) must be paid before completing the service.",
+          });
+        }
+
+        updateSet.service_completed = true;
+        updateSet.service_completed_at = new Date();
+        updateSet.payment_stage =
+          booking.final_paid || booking.isPaid ? "fully_paid" : "final_due";
+      }
+
+      const filter = { _id: new ObjectId(id) };
+      const updateDoc = { $set: updateSet };
+
+      const result = await bookingsCollection.updateOne(filter, updateDoc);
+      res.send(result);
+    } catch (err) {
+      console.error("Status update error:", err);
+      res.status(500).send({ message: "Failed to update project status" });
+    }
+  }
+);
+
+// Mark Service Completed (Decorator or Admin) - Unlocks remaining 50%
+app.patch(
+  "/api/bookings/:id/service-complete",
+  ensureDB,
+  verifyToken,
+  verifyDecorator,
+  async (req, res) => {
+    try {
+      const id = req.params.id;
+      const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+
+      if (!booking) {
+        return res.status(404).send({ message: "Booking not found" });
+      }
+
+      const isAdvanceDone =
+        booking.advance_paid ||
+        booking.isPaid ||
+        booking.payment_stage === "advance_paid" ||
+        booking.payment_stage === "fully_paid";
+
+      if (!isAdvanceDone) {
+        return res.status(400).send({
+          message:
+            "Advance payment (50%) must be paid before marking service as completed.",
+        });
+      }
+
+      const now = new Date();
+      const newStage =
+        booking.final_paid || booking.isPaid ? "fully_paid" : "final_due";
+
+      const result = await bookingsCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            service_completed: true,
+            service_completed_at: now,
+            status: "completed",
+            payment_stage: newStage,
+            [`statusHistory.completed`]: now,
+            updatedAt: now,
+          },
+        }
+      );
+
+      res.send({
+        success: true,
+        message: "Service marked as completed. Final payment is now unlocked.",
+        result,
+      });
+    } catch (err) {
+      console.error("Error completing service:", err);
+      res.status(500).send({ message: "Failed to mark service completed" });
+    }
   }
 );
 
@@ -916,11 +1389,20 @@ app.delete("/api/bookings/:id", ensureDB, verifyToken, async (req, res) => {
     _id: new ObjectId(id),
   });
 
+  if (!booking) {
+    return res.status(404).send({ message: "Booking not found" });
+  }
+
   if (booking.userEmail !== req.user.email) {
     return res.status(403).send({ message: "Forbidden access" });
   }
 
-  if (booking.isPaid) {
+  // Cancel only allowed while nothing is paid
+  if (
+    booking.isPaid ||
+    booking.advance_paid ||
+    (booking.payment_stage && booking.payment_stage !== "unpaid")
+  ) {
     return res.status(400).send({
       message: "Cannot cancel paid booking. Please contact support.",
     });
@@ -936,40 +1418,231 @@ app.delete("/api/bookings/:id", ensureDB, verifyToken, async (req, res) => {
 
 // Create Payment Intent
 app.post("/api/create-payment-intent", verifyToken, async (req, res) => {
-  const { amount } = req.body;
-  const amountInCents = Math.round(amount * 100);
+  try {
+    const { amount, bookingId, payment_type = "advance" } = req.body;
 
-  const paymentIntent = await stripe.paymentIntents.create({
-    amount: amountInCents,
-    currency: "bdt",
-    payment_method_types: ["card"],
-  });
+    if (bookingId) {
+      await ensureConnection();
+      const booking = await bookingsCollection.findOne({ _id: new ObjectId(bookingId) });
+      if (booking) {
+        if (payment_type === "final") {
+          const isAdvanceDone =
+            booking.advance_paid ||
+            booking.isPaid ||
+            booking.payment_stage === "advance_paid" ||
+            booking.payment_stage === "final_due";
 
-  res.send({ clientSecret: paymentIntent.client_secret });
+          if (!isAdvanceDone) {
+            return res.status(400).send({
+              message: "Advance payment (50%) must be paid before final payment.",
+            });
+          }
+
+          if (booking.final_paid || booking.payment_stage === "fully_paid") {
+            return res.status(400).send({
+              message: "Final payment has already been completed.",
+            });
+          }
+        } else {
+          // Advance payment
+          if (
+            booking.advance_paid ||
+            booking.isPaid ||
+            booking.payment_stage === "advance_paid" ||
+            booking.payment_stage === "fully_paid"
+          ) {
+            return res.status(400).send({
+              message: "Advance payment has already been completed.",
+            });
+          }
+        }
+      }
+    }
+
+    const amountInCents = Math.round(amount * 100);
+
+    const paymentIntent = await stripe.paymentIntents.create({
+      amount: amountInCents,
+      currency: "bdt",
+      payment_method_types: ["card"],
+      metadata: {
+        bookingId: bookingId || "",
+        payment_type: payment_type || "advance",
+      },
+    });
+
+    res.send({ clientSecret: paymentIntent.client_secret });
+  } catch (err) {
+    console.error("Payment intent error:", err);
+    res.status(500).send({ message: "Failed to create payment intent" });
+  }
 });
 
 // Save Payment
 app.post("/api/payments", ensureDB, verifyToken, async (req, res) => {
-  const payment = {
-    ...req.body,
-    createdAt: new Date(),
-  };
+  try {
+    const {
+      bookingId,
+      userEmail,
+      userName,
+      serviceName,
+      currency = "bdt",
+      paymentMethod = "card",
+      transactionId,
+      payment_type,
+      paymentType,
+    } = req.body;
 
-  const result = await paymentsCollection.insertOne(payment);
-
-  // Update booking payment status
-  await bookingsCollection.updateOne(
-    { _id: new ObjectId(payment.bookingId) },
-    {
-      $set: {
-        isPaid: true,
-        paymentId: result.insertedId.toString(),
-        paidAt: new Date(),
-      },
+    if (!bookingId) {
+      return res.status(400).send({ message: "bookingId is required" });
     }
-  );
 
-  res.send(result);
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(bookingId),
+    });
+
+    if (!booking) {
+      return res.status(404).send({ message: "Booking not found" });
+    }
+
+    const totalAmount = Number(
+      booking.serviceCost || booking.totalAmount || req.body.amount || 0
+    );
+    const advanceAmount =
+      booking.advance_amount != null
+        ? booking.advance_amount
+        : Math.round(totalAmount * 0.5);
+    const remainingAmount =
+      booking.remaining_amount != null
+        ? booking.remaining_amount
+        : totalAmount - advanceAmount;
+
+    const chosenType =
+      payment_type ||
+      paymentType ||
+      (booking.advance_paid && !booking.final_paid ? "final" : "advance");
+
+    const now = new Date();
+    const finalTxnId =
+      transactionId ||
+      `txn_${chosenType}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+    // Prevent double payment for same transaction
+    const existingPayment = await paymentsCollection.findOne({
+      transactionId: finalTxnId,
+    });
+    if (existingPayment) {
+      return res.send({
+        success: true,
+        payment: existingPayment,
+        message: "Payment already recorded",
+      });
+    }
+
+    if (chosenType === "final") {
+      const isAdvanceDone =
+        booking.advance_paid ||
+        booking.isPaid ||
+        booking.payment_stage === "advance_paid" ||
+        booking.payment_stage === "final_due";
+
+      if (!isAdvanceDone) {
+        return res.status(400).send({
+          message: "Advance payment is required before final payment.",
+        });
+      }
+
+      if (booking.final_paid || booking.payment_stage === "fully_paid") {
+        return res.status(400).send({
+          message: "Final payment has already been completed.",
+        });
+      }
+
+      const payment = {
+        bookingId: bookingId.toString(),
+        userEmail: userEmail || booking.userEmail,
+        userName: userName || booking.userName,
+        serviceName: `${booking.serviceName || serviceName} - Final (50%)`,
+        originalServiceName: booking.serviceName || serviceName,
+        amount: remainingAmount,
+        currency,
+        paymentMethod,
+        paymentType: "final",
+        paymentLabel: "Final (50%)",
+        transactionId: finalTxnId,
+        createdAt: now,
+      };
+
+      const result = await paymentsCollection.insertOne(payment);
+
+      await bookingsCollection.updateOne(
+        { _id: new ObjectId(bookingId) },
+        {
+          $set: {
+            final_paid: true,
+            remaining_amount: remainingAmount,
+            final_paid_at: now,
+            payment_stage: "fully_paid",
+            isPaid: true,
+            paidAt: now,
+            finalPaymentId: result.insertedId.toString(),
+            updatedAt: now,
+          },
+        }
+      );
+
+      return res.send({ ...result, payment });
+    } else {
+      // Advance payment
+      if (
+        booking.advance_paid ||
+        booking.isPaid ||
+        booking.payment_stage === "advance_paid" ||
+        booking.payment_stage === "fully_paid"
+      ) {
+        return res.status(400).send({
+          message: "Advance payment has already been completed.",
+        });
+      }
+
+      const payment = {
+        bookingId: bookingId.toString(),
+        userEmail: userEmail || booking.userEmail,
+        userName: userName || booking.userName,
+        serviceName: `${booking.serviceName || serviceName} - Advance (50%)`,
+        originalServiceName: booking.serviceName || serviceName,
+        amount: advanceAmount,
+        currency,
+        paymentMethod,
+        paymentType: "advance",
+        paymentLabel: "Advance (50%)",
+        transactionId: finalTxnId,
+        createdAt: now,
+      };
+
+      const result = await paymentsCollection.insertOne(payment);
+
+      await bookingsCollection.updateOne(
+        { _id: new ObjectId(bookingId) },
+        {
+          $set: {
+            advance_paid: true,
+            advance_amount: advanceAmount,
+            remaining_amount: remainingAmount,
+            advance_paid_at: now,
+            payment_stage: "advance_paid",
+            advancePaymentId: result.insertedId.toString(),
+            updatedAt: now,
+          },
+        }
+      );
+
+      return res.send({ ...result, payment });
+    }
+  } catch (err) {
+    console.error("Save payment error:", err);
+    res.status(500).send({ message: "Failed to record payment" });
+  }
 });
 
 // Get User Payments
@@ -994,9 +1667,69 @@ app.get(
 );
 
 // Create Checkout Session
-app.post("/api/create-checkout-session", verifyToken, async (req, res) => {
+app.post("/api/create-checkout-session", ensureDB, verifyToken, async (req, res) => {
   try {
-    const { bookingId, amount, serviceName, userEmail } = req.body;
+    const {
+      bookingId,
+      amount,
+      serviceName,
+      userEmail,
+      payment_type = "advance",
+    } = req.body;
+
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(bookingId),
+    });
+
+    if (!booking) {
+      return res.status(404).send({ message: "Booking not found" });
+    }
+
+    const totalAmount = Number(
+      booking.serviceCost || booking.totalAmount || amount || 0
+    );
+    const advanceAmount =
+      booking.advance_amount != null
+        ? booking.advance_amount
+        : Math.round(totalAmount * 0.5);
+    const remainingAmount =
+      booking.remaining_amount != null
+        ? booking.remaining_amount
+        : totalAmount - advanceAmount;
+
+    const chargeAmount = payment_type === "final" ? remainingAmount : advanceAmount;
+    const label = payment_type === "final" ? "Final (50%)" : "Advance (50%)";
+
+    if (payment_type === "final") {
+      const isAdvanceDone =
+        booking.advance_paid ||
+        booking.isPaid ||
+        booking.payment_stage === "advance_paid" ||
+        booking.payment_stage === "final_due";
+
+      if (!isAdvanceDone) {
+        return res.status(400).send({
+          message: "Advance payment is required before final payment.",
+        });
+      }
+
+      if (booking.final_paid || booking.payment_stage === "fully_paid") {
+        return res.status(400).send({
+          message: "Final payment has already been completed.",
+        });
+      }
+    } else {
+      if (
+        booking.advance_paid ||
+        booking.isPaid ||
+        booking.payment_stage === "advance_paid" ||
+        booking.payment_stage === "fully_paid"
+      ) {
+        return res.status(400).send({
+          message: "Advance payment has already been completed.",
+        });
+      }
+    }
 
     const session = await stripe.checkout.sessions.create({
       payment_method_types: ["card"],
@@ -1005,21 +1738,22 @@ app.post("/api/create-checkout-session", verifyToken, async (req, res) => {
           price_data: {
             currency: "bdt",
             product_data: {
-              name: serviceName,
+              name: `${serviceName} - ${label}`,
               description: "Professional Decoration Service",
             },
-            unit_amount: Math.round(amount * 100),
+            unit_amount: Math.round(chargeAmount * 100),
           },
           quantity: 1,
         },
       ],
       mode: "payment",
-      success_url: `${process.env.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}&booking_id=${bookingId}`,
+      success_url: `${process.env.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}&booking_id=${bookingId}&payment_type=${payment_type}`,
       cancel_url: `${process.env.CLIENT_URL}/payment/cancel?booking_id=${bookingId}`,
       customer_email: userEmail,
       metadata: {
         bookingId: bookingId,
         serviceName: serviceName,
+        payment_type: payment_type,
       },
     });
 
@@ -1058,27 +1792,69 @@ app.post("/api/verify-payment", ensureDB, verifyToken, async (req, res) => {
         });
       }
 
+      const pType = session.metadata?.payment_type || "advance";
+      const pLabel = pType === "final" ? "Final (50%)" : "Advance (50%)";
+
       const payment = {
         bookingId,
         userEmail: session.customer_email,
         amount: session.amount_total / 100,
         transactionId: session.payment_intent,
-        serviceName: session.metadata?.serviceName || "Unknown Service",
+        serviceName: `${session.metadata?.serviceName || "Decoration Service"} - ${pLabel}`,
+        originalServiceName: session.metadata?.serviceName || "Decoration Service",
+        paymentType: pType,
+        paymentLabel: pLabel,
         createdAt: new Date(),
       };
 
       const paymentResult = await paymentsCollection.insertOne(payment);
 
-      await bookingsCollection.updateOne(
-        { _id: new ObjectId(bookingId) },
-        {
-          $set: {
-            isPaid: true,
-            paymentId: paymentResult.insertedId.toString(),
-            paidAt: new Date(),
-          },
-        }
+      const booking = await bookingsCollection.findOne({
+        _id: new ObjectId(bookingId),
+      });
+
+      const totalAmount = Number(
+        booking?.serviceCost || booking?.totalAmount || payment.amount * 2
       );
+      const advanceAmount =
+        booking?.advance_amount != null
+          ? booking.advance_amount
+          : Math.round(totalAmount * 0.5);
+      const remainingAmount =
+        booking?.remaining_amount != null
+          ? booking.remaining_amount
+          : totalAmount - advanceAmount;
+
+      if (pType === "final") {
+        await bookingsCollection.updateOne(
+          { _id: new ObjectId(bookingId) },
+          {
+            $set: {
+              final_paid: true,
+              remaining_amount: remainingAmount,
+              final_paid_at: new Date(),
+              payment_stage: "fully_paid",
+              isPaid: true,
+              paidAt: new Date(),
+              finalPaymentId: paymentResult.insertedId.toString(),
+            },
+          }
+        );
+      } else {
+        await bookingsCollection.updateOne(
+          { _id: new ObjectId(bookingId) },
+          {
+            $set: {
+              advance_paid: true,
+              advance_amount: advanceAmount,
+              remaining_amount: remainingAmount,
+              advance_paid_at: new Date(),
+              payment_stage: "advance_paid",
+              advancePaymentId: paymentResult.insertedId.toString(),
+            },
+          }
+        );
+      }
 
       res.send({ success: true, payment });
     } else {
